@@ -1,0 +1,69 @@
+name: VPS Watch
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: '模拟故障（测试告警链路）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe VPS
+        id: probe
+        run: |
+          HOST=179.253.255.151
+          if [ "${{ inputs.simulate_failure }}" = "true" ]; then
+            echo "forced failure for test"
+            echo "down=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ok=0
+          for p in 443 53208 8443; do
+            if timeout 6 bash -c "echo > /dev/tcp/$HOST/$p" 2>/dev/null; then
+              ok=$((ok+1))
+            fi
+          done
+          echo "reachable ports: $ok/3"
+          if [ "$ok" -eq 0 ]; then
+            echo "down=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "down=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Alert on failure (once per outage)
+        if: steps.probe.outputs.down == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+        run: |
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search 'VPS 探活失败 in:title' --json number --jq 'length')
+          if [ "$existing" != "0" ]; then
+            echo "already alerted, skip"
+            exit 0
+          fi
+          gh issue create -R "$GITHUB_REPOSITORY" \
+            --title "VPS 探活失败 $(date -u '+%F %H:%M UTC')" \
+            --body "179.253.255.151 的 443 / 53208 / 8443 全部不可达（GitHub Actions 外部探活）。"
+          curl -s -m 15 "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
+            --data-urlencode "chat_id=$TG_CHAT" \
+            --data-urlencode "text=🚨 VPS 探活失败：179.253.255.151 的 443/53208/8443 全部连不上（$(date -u '+%m-%d %H:%M UTC')）。若持续，请检查 DMIT 面板。"
+
+      - name: Close alert on recovery
+        if: steps.probe.outputs.down == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for n in $(gh issue list -R "$GITHUB_REPOSITORY" --state open --search 'VPS 探活失败 in:title' --json number --jq '.[].number'); do
+            gh issue close -R "$GITHUB_REPOSITORY" "$n" -c "VPS 已恢复，自动关闭。"
+          done
